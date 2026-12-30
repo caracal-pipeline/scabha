@@ -237,6 +237,17 @@ def test_nested_formula_via_subst():
         assert result == "/data/obs.lightcurves/lc.reg"
 
 
+def test_circular_formulas():
+    """Test that formulas that refer to themselves, or to each other, give a clear error, not endless recursion"""
+    for current in dict(a="=current.a"), dict(a="=current.b", b="=current.a"):
+        ns = SubstitutionNS(current=dict(current))
+        with substitutions_from(ns, raise_errors=True) as context:
+            evaltor = Evaluator(ns, context, location=["top"])
+            results = evaltor.evaluate_dict(current, corresponding_ns=ns.current, raise_substitution_errors=False)
+            assert isinstance(results["a"], Unresolved), f"{current}: {results}"
+            assert "recursion" not in str(results["a"].errors)
+
+
 def test_double_brace_escape():
     """Test that {{ and }} properly escape to literal { and } in {}-substitutions.
     Regression test for https://github.com/caracal-pipeline/stimela/issues/265

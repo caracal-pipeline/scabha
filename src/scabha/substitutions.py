@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Union
 from omegaconf import DictConfig
 
 from .basetypes import EmptyDictDefault, Unresolved
-from .exceptions import AbortError, CyclicSubstitutionError, Error, ParserError, SubstitutionError
+from .exceptions import AbortError, CyclicSubstitutionError, Error, FormulaError, ParserError, SubstitutionError
 
 
 # thanks to https://gist.github.com/bgusach/a967e0587d6e01e889fd1d776c5f3729
@@ -236,6 +236,8 @@ class SubstitutionContext(object):
         self.forgivens = []
         # optional reference to an Evaluator, used to resolve =formulas during {}-substitution lookups
         self.evaluator = None
+        # locations of the =formulas that are being evaluated during lookups, used to detect circular references
+        self._formula_locations = set()
 
     _current_contexts = {}
 
@@ -282,6 +284,10 @@ class SubstitutionContext(object):
                 return value
             # if value is an =formula and we have an evaluator, evaluate the formula
             if self.evaluator is not None and value.startswith("=") and not value.startswith("=="):
+                formula_location = tuple(location)
+                if formula_location in self._formula_locations:
+                    raise FormulaError(f"{'.'.join(location)}: self-referencing formula or substitution")
+                self._formula_locations.add(formula_location)
                 try:
                     return self.evaluator.evaluate(value, sublocation=location)
                 except AbortError:
@@ -295,6 +301,8 @@ class SubstitutionContext(object):
                     if self.raise_errors:
                         raise
                     return value
+                finally:
+                    self._formula_locations.discard(formula_location)
             if "{" not in value:
                 return value
             newvalue = self._evaluate_str(value, location, nesting)
