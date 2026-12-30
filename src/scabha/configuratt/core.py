@@ -1,4 +1,5 @@
 import importlib
+import importlib.resources
 import os.path
 import re
 import uuid
@@ -28,6 +29,7 @@ def load(
     no_toplevel_cache=False,
     include_stack=[],
     verbose: bool = False,
+    sources_validated: bool = False,
 ):
     """Loads config file, using a previously loaded config to resolve _use references.
 
@@ -43,12 +45,22 @@ def load(
         include_stack: list of paths which have been included. Used to catch recursive includes.
         include_path (str, optional):
             if set, path to each config file will be included in the section as element 'include_path'
+        sources_validated (bool, optional): if True, use_sources have already been placement-checked
+            by the caller, and are not checked again. Set by load_nested() when loading a batch of
+            files against one set of sources.
 
     Returns:
         Tuple of (conf, dependencies)
             conf (DictConfig): config object
             dependencies (ConfigDependencies): filenames that were _included
     """
+    name = name or os.path.basename(path)
+
+    # check sources before consulting the cache: the cache is keyed on path alone, so a cache hit
+    # would otherwise let a bad source through unexamined
+    if not sources_validated:
+        validate_use_sources(use_sources, name)
+
     use_toplevel_cache = use_cache and not no_toplevel_cache
     conf, dependencies = load_cache((path,), verbose=verbose) if use_toplevel_cache else (None, None)
 
@@ -61,7 +73,7 @@ def load(
                 return self_namespace[arg]
             raise KeyError(f"invalid '${{self:arg}}' substitution in {path}")
 
-        OmegaConf.register_new_resolver("self", self_namespace_resolver)
+        OmegaConf.register_resolver("self", self_namespace_resolver)
         try:
             subconf = OmegaConf.load(path)
             # force resolution of interpolations at this point (otherwise they happen lazily)
@@ -70,7 +82,8 @@ def load(
         finally:
             OmegaConf.clear_resolver("self")
 
-        name = name or os.path.basename(path)
+        # check placement here, while key order still reflects the file as written
+        validate_directive_placement(subconf, location, name)
         dependencies = ConfigDependencies()
         dependencies.add(path)
         # include ourself into sources, if _use is in effect, and we've enabled selfrefs
@@ -146,6 +159,9 @@ def load_nested(
     NameError
         If subsection name is not resolved
     """
+    # one check for the whole batch, rather than one per file against the same sources
+    validate_use_sources(use_sources, "config batch")
+
     section_content, dependencies = load_cache(filelist, verbose=verbose) if use_cache else (None, None)
 
     if section_content is None:
@@ -154,7 +170,13 @@ def load_nested(
 
         for path in filelist:
             # load file
-            subconf, deps = load(path, location=location, use_sources=use_sources, include_path=include_path)
+            subconf, deps = load(
+                path,
+                location=location,
+                use_sources=use_sources,
+                include_path=include_path,
+                sources_validated=True,
+            )
             dependencies.update(deps)
             if include_path:
                 subconf[include_path] = path
@@ -191,6 +213,90 @@ def load_nested(
             save_cache(filelist, section_content, dependencies, verbose=verbose)
 
     return section_content, dependencies
+
+
+def _is_directive(key: str) -> bool:
+    """Internal helper: True if the key is an _include/_use/_scrub directive, bare or suffixed"""
+    return (
+        key in ("_include", "_use", "_scrub")
+        or key.startswith("_include_")
+        or key.startswith("_use_")
+        or key.startswith("_scrub_")
+    )
+
+
+def validate_directive_placement(conf: Any, location: Optional[str], name: str):
+    """Checks where _include/_use directives sit in each mapping of a config tree.
+
+    A directive's position sets its merge priority, so bare _include/_use must come before any content
+    key (lowest priority) and _include_post/_use_post after all of them (highest). The _<suffix> forms
+    take the priority of wherever they appear, so they are free to sit anywhere.
+
+    Only a freshly parsed file can be judged this way. Merging a mapping with the content of an
+    enclosing _include rewrites its key order, so the order seen after resolve_config_refs() says
+    nothing about what the author wrote - hence this runs at parse time and never on merged configs.
+
+    Parameters
+    ----------
+    conf : OmegaConf object
+        freshly parsed configuration object
+    location : str or None
+        location of this configuration section, used for messages
+    name : str
+        name of this configuration file, used for messages
+
+    Raises
+    ------
+    ConfigurattError
+        If a directive is placed where its priority would be ambiguous
+    """
+    # in a structured config (as stimela passes for _use), a node can stand in for None, MISSING or an
+    # unresolved interpolation instead of holding content. Those have no keys to check, and iterating
+    # one raises ConfigTypeError
+    if isinstance(conf, (DictConfig, ListConfig)):
+        if conf._is_none() or conf._is_missing() or conf._is_interpolation():
+            return
+
+    if isinstance(conf, DictConfig):
+        errloc = f"config error at {location or 'top level'} in {name}"
+        conf_keys = list(conf.keys())
+        first_content = next((i for i, key in enumerate(conf_keys) if not _is_directive(key)), None)
+        last_non_post = None
+        for i, key in enumerate(conf_keys):
+            if key not in ("_include_post", "_use_post", "_scrub_post"):
+                last_non_post = i
+        for i, key in enumerate(conf_keys):
+            if key in ("_include", "_use"):
+                if first_content is not None and i > first_content:
+                    raise ConfigurattError(
+                        f"{errloc}: '{key}' must appear at the top of the mapping before any content keys; "
+                        f"use '_{key.lstrip('_')}_<suffix>' for mid-mapping placement"
+                    )
+            elif key in ("_include_post", "_use_post"):
+                if last_non_post is not None and i < last_non_post:
+                    raise ConfigurattError(
+                        f"{errloc}: '{key}' must appear at the bottom of the mapping after all content keys"
+                    )
+        for key, value in conf.items_ex(resolve=False):
+            validate_directive_placement(value, f"{location}.{key}" if location else key, name)
+    elif isinstance(conf, ListConfig):
+        for i, value in enumerate(conf._iter_ex(resolve=False)):
+            validate_directive_placement(value, f"{location or ''}[{i}]", name)
+
+
+def validate_use_sources(use_sources: Optional[List[DictConfig]], name: str):
+    """Checks directive placement in _use sources supplied by the caller.
+
+    Sources loaded via load() were checked when they were parsed, but a caller can also pass a config
+    it parsed itself (straight from OmegaConf.load(), or built with OmegaConf.structured()), and
+    nothing else in the loader ever looks at those.
+
+    Sources are re-checked on each top-level load rather than remembered, since a caller is free to
+    keep filling a source in between loads - stimela builds its config that way. Callers that load a
+    batch of files against one set of sources should check them once via load_nested() instead.
+    """
+    for source in use_sources or ():
+        validate_directive_placement(source, None, f"_use source supplied to {name}")
 
 
 def resolve_config_refs(
@@ -244,8 +350,6 @@ def resolve_config_refs(
     selfrefs = use_sources and conf is use_sources[0]
 
     if isinstance(conf, DictConfig):
-        ## NB: perhaps have _use and _include take effect at the point they're inserted?
-        ## also add an _all statement to insert a section into all section that follow
         # since _use and _include statements can be nested, keep on processing until all are resolved
         updated = True
         recurse = 0
@@ -256,7 +360,13 @@ def resolve_config_refs(
             recurse += 1
             if recurse > 20:
                 raise ConfigurattError(f"{errloc}: recursion limit exceeded, check your _use and _include statements")
-            # handle _include/_include_post entries
+
+            # All _include/_use directives (bare, suffixed, and _post) use the same positional-insertion
+            # semantics: directives appearing later in the mapping have higher priority than earlier ones.
+            # Snapshot key order up front; helper functions pop their directive keys from conf as they run.
+            orig_keys = list(conf.keys())
+            loaded_directives = {}
+
             if includes:
                 # helper function: process includes recursively
                 def process_include_directive(include_files: List[str], keyword: str, directive: Any, subpath=None):
@@ -273,14 +383,15 @@ def resolve_config_refs(
                     else:
                         raise ConfigurattError(f"{errloc}: {keyword} contains invalid entry of type {type(directive)}")
 
-                # helper function: load list of _include or _include_post files, returns accumulated DictConfig
+                # helper function: load list of include files, returns accumulated DictConfig
                 def load_include_files(keyword):
                     # pop include directive, return if None
                     include_directive = pop_conf(conf, keyword, None)
                     if include_directive is None:
                         return None
-                    # get corresponding _scrub or _scrub_post directive
-                    scrub = pop_conf(conf, keyword.replace("include", "scrub"), None)
+                    # get corresponding _scrub directive (_include → _scrub, _include_X → _scrub_X)
+                    scrub_key = "_scrub" if keyword == "_include" else "_scrub_" + keyword[len("_include_") :]
+                    scrub = pop_conf(conf, scrub_key, None)
                     if isinstance(scrub, str):
                         scrub = [scrub]
 
@@ -289,50 +400,148 @@ def resolve_config_refs(
 
                     accum_incl_conf = OmegaConf.create()
 
+                    # helper function -- finds given include file (including trying an implicit .yml or .yaml
+                    # extension) returns full name of file if found, else return None if include is optional,
+                    # else adds fail record and raises exception. If opt=True, this is stronger than optional
+                    # (no warnings raised)
+                    def find_include_file(path: str, opt: bool = False):
+                        # if path already has an extension, only try the pathname itself
+                        if os.path.splitext(path)[1]:
+                            candidates = [path]
+                        # else try the pathname itself, plus implicit extensions
+                        else:
+                            candidates = [path] + [path + ext for ext in IMPLICIT_EXTENSIONS]
+                        # now try all of them and return a matching one if found
+                        for candidate in candidates:
+                            if os.path.isfile(candidate):
+                                return candidate
+                        # not found — record the original bare path so have_deps_changed can try all extensions
+                        if opt:
+                            return None
+                        elif optional:
+                            dependencies.add_fail(FailRecord(path, pathname, warn=warn))
+                            if warn:
+                                print(f"Warning: unable to find optional include {path}")
+                            return None
+                        raise ConfigurattError(f"{errloc}: {keyword} {path} does not exist")
+
                     # load includes
                     for incl in include_files:
                         if not incl:
                             raise ConfigurattError(f"{errloc}: empty {keyword} specifier")
-                        # check for [flags] at end of specifier
-                        match = re.match(r"^(.*)\[(.*)\]$", incl)
+                        # check for [flags] at end of specifier (optional/warn)
+                        match = re.match(r"^(.*?)\s*\[([^\]]*)\]$", incl)
                         if match:
-                            incl = match.group(1)
-                            flags = set([x.strip().lower() for x in match.group(2).split(",")])
+                            incl_raw = match.group(1).strip()
+                            flags = {f.strip().lower() for f in match.group(2).split(",")}
                             warn = "warn" in flags
                             optional = "optional" in flags
                         else:
-                            flags = {}
+                            incl_raw = incl
                             warn = optional = False
 
-                        # helper function -- finds given include file (including trying an implicit .yml or .yaml
-                        # extension) returns full name of file if found, else return None if include is optional,
-                        # else adds fail record and raises exception. If opt=True, this is stronger than optional
-                        # (no warnings raised)
-                        def find_include_file(path: str, opt: bool = False):
-                            # if path already has an extension, only try the pathname itself
-                            if os.path.splitext(path)[1]:
-                                paths = [path]
-                            # else try the pathname itself, plus implicit extensions
+                        # Parse :: syntax: [modulename::]filename.yml[::section.path]
+                        parts = incl_raw.split("::", 2)
+                        module = None
+                        section = None
+                        if len(parts) == 1:
+                            incl = parts[0].strip()
+                        elif len(parts) == 2:
+                            p0, p1 = parts[0].strip(), parts[1].strip()
+                            # treat as filename::section only when p0 looks like a filesystem path
+                            # (avoid splitext(), since dotted module names like "mypkg.sub" are valid)
+                            ext = os.path.splitext(p0)[1].lower()
+                            if ext in IMPLICIT_EXTENSIONS or os.sep in p0 or "/" in p0:
+                                incl = p0
+                                section = p1 or None
                             else:
-                                paths = [path] + [path + ext for ext in IMPLICIT_EXTENSIONS]
-                            # now try all of them and return a matching one if found
-                            for path in paths:
-                                if os.path.isfile(path):
-                                    return path
-                            # end of loop with no matching files? Raise error
-                            else:
-                                if opt:
-                                    return None
-                                elif optional:
-                                    dependencies.add_fail(FailRecord(path, pathname, warn=warn))
-                                    if warn:
-                                        print(f"Warning: unable to find optional include {path}")
-                                    return None
-                                raise ConfigurattError(f"{errloc}: {keyword} {path} does not exist")
+                                # Ambiguous: could be module::filename or filename::section (with implicit ext).
+                                # Probe using the same directories that regular relative-path resolution uses,
+                                # so the result is consistent regardless of process CWD.
+                                search_dirs = [".", os.path.dirname(pathname)] + PATH
+                                found_as_file = any(
+                                    os.path.isfile(os.path.join(d, p0 + ext))
+                                    for d in search_dirs
+                                    for ext in ([""] + list(IMPLICIT_EXTENSIONS))
+                                )
+                                if found_as_file:
+                                    incl = p0
+                                    section = p1 or None
+                                else:
+                                    module = p0 or None
+                                    incl = p1
+                        else:
+                            # 3 parts: module::filename::section
+                            module = parts[0].strip() or None
+                            incl = parts[1].strip()
+                            section = parts[2].strip() or None
 
-                        # check for (location)filename.yaml or (location)/filename.yaml style
-                        match = re.match(r"^\((.+)\)/?(.+)$", incl)
-                        if match:
+                        # if a module was specified via :: syntax, resolve it using importlib.resources
+                        if module is not None:
+                            try:
+                                pkg = importlib.resources.files(module)
+                            except (ModuleNotFoundError, TypeError) as exc:
+                                if optional:
+                                    dependencies.add_fail(
+                                        FailRecord(incl_raw, pathname, modulename=module, fname=incl, warn=warn)
+                                    )
+                                    if warn:
+                                        print(
+                                            f"Warning: unable to find module '{module}' for optional include {incl_raw}"
+                                        )
+                                    continue
+                                raise ConfigurattError(
+                                    f"{errloc}: {keyword} {incl_raw}: can't find module '{module}' ({exc})"
+                                )
+                            # Use Traversable API to find resource; handles regular installs and namespace packages.
+                            # Try the name as-is, then with implicit extensions (same logic as find_include_file).
+                            resource = None
+                            exts_to_try = [""] if os.path.splitext(incl)[1] else [""] + list(IMPLICIT_EXTENSIONS)
+                            for ext_try in exts_to_try:
+                                candidate = pkg.joinpath(incl + ext_try)
+                                try:
+                                    if candidate.is_file():
+                                        resource = candidate
+                                        break
+                                except Exception:
+                                    pass
+                            if resource is None:
+                                if optional:
+                                    dependencies.add_fail(
+                                        FailRecord(incl_raw, pathname, modulename=module, fname=incl, warn=warn)
+                                    )
+                                    if warn:
+                                        print(
+                                            f"Warning: '{incl}' not found in module '{module}'"
+                                            f" for optional include {incl_raw}"
+                                        )
+                                    continue
+                                raise ConfigurattError(
+                                    f"{errloc}: {keyword} {incl_raw}: '{incl}' not found in module '{module}'"
+                                )
+                            # Materialize to a real filesystem path.
+                            # str() works for regular (non-zip) installs; zip-packaged resources are not yet
+                            # fully supported (TODO: use importlib.resources.as_file() when restructuring load()).
+                            filename = str(resource)
+                            if not os.path.isfile(filename):
+                                if optional:
+                                    dependencies.add_fail(
+                                        FailRecord(incl_raw, pathname, modulename=module, fname=incl, warn=warn)
+                                    )
+                                    if warn:
+                                        print(
+                                            f"Warning: '{incl}' found in module '{module}' but can't be accessed"
+                                            f" as a regular file (zip-packaged resources are not yet supported);"
+                                            f" skipping optional include {incl_raw}"
+                                        )
+                                    continue
+                                raise ConfigurattError(
+                                    f"{errloc}: {keyword} {incl_raw}: '{incl}' found in module '{module}'"
+                                    f" but can't be accessed as a regular file"
+                                    f" (zip-packaged resources are not yet supported)"
+                                )
+                        # check for legacy (location)filename.yaml or (location)/filename.yaml style
+                        elif match := re.match(r"^\((.+)\)/?(.+)$", incl):
                             modulename, filename = match.groups()
                             if modulename.startswith("."):
                                 filename = os.path.join(os.path.dirname(pathname), modulename, filename)
@@ -420,6 +629,28 @@ def resolve_config_refs(
                         )  # do not expand _use statements in included files, this is done below
 
                         dependencies.update(deps)
+
+                        # apply section selector if specified, e.g. filename.yml::cabs.bar
+                        if section is not None:
+                            selected = incl_conf
+                            for key in section.split("."):
+                                if not isinstance(selected, DictConfig) or key not in selected:
+                                    if optional:
+                                        dependencies.add_fail(FailRecord(incl_raw, pathname, warn=warn))
+                                        if warn:
+                                            print(
+                                                f"Warning: section '{section}' not found in optional include {filename}"
+                                            )
+                                        selected = None
+                                        break
+                                    raise ConfigurattError(f"{errloc}: section '{section}' not found in {filename}")
+                                selected = selected[key]
+                            if selected is None:
+                                continue
+                            if not isinstance(selected, DictConfig):
+                                raise ConfigurattError(f"{errloc}: section '{section}' in {filename} is not a mapping")
+                            incl_conf = selected
+
                         if include_path is not None:
                             incl_conf[include_path] = filename
 
@@ -434,24 +665,19 @@ def resolve_config_refs(
 
                     return accum_incl_conf
 
-                accum_pre = load_include_files("_include")
-                accum_post = load_include_files("_include_post")
+                for key in orig_keys:
+                    if key == "_include" or key.startswith("_include_"):
+                        loaded_directives[key] = load_include_files(key)
 
-                # merge: our section overrides anything that has been included
-                conf = OmegaConf.unsafe_merge(accum_pre or {}, conf, accum_post or {})
-                if accum_pre or accum_post:
-                    updated = True
-                if selfrefs:
-                    use_sources[0] = conf
-
-            # handle _use entries
             if use_sources is not None:
 
                 def load_use_sections(keyword):
                     merge_sections = pop_conf(conf, keyword, None)
                     if merge_sections is None:
                         return None
-                    scrub = pop_conf(conf, keyword.replace("use", "scrub"), None)
+                    # get corresponding _scrub directive (_use → _scrub, _use_X → _scrub_X)
+                    scrub_key = "_scrub" if keyword == "_use" else "_scrub_" + keyword[len("_use_") :]
+                    scrub = pop_conf(conf, scrub_key, None)
                     if type(merge_sections) is str:
                         merge_sections = [merge_sections]
                     elif not isinstance(merge_sections, Sequence):
@@ -482,16 +708,43 @@ def resolve_config_refs(
                         return base
                     return None
 
-                base = load_use_sections("_use")
-                if base is not None:
-                    base.merge_with(conf)
-                    conf = base
-                post = load_use_sections("_use_post")
-                if post is not None:
-                    conf.merge_with(post)
+                for key in orig_keys:
+                    if (key == "_use" or key.startswith("_use_")) and key not in loaded_directives:
+                        loaded_directives[key] = load_use_sections(key)
 
+            # Rebuild conf: merge each directive's content at its position in the key order.
+            # Merges are applied in mapping order, so later entries override earlier ones —
+            # uniform positional semantics for all directive forms (_include, _include_SUFFIX,
+            # _include_post, _use, _use_SUFFIX, _use_post). Full (deep) merge semantics are
+            # preserved so that nested keys are handled correctly.
+            if loaded_directives:
+                updated = True
+                # Collect parts in key order, then merge once — O(N) instead of O(N²).
+                parts = []
+                for key in orig_keys:
+                    if key in loaded_directives:
+                        loaded = loaded_directives[key]
+                        if loaded is not None:
+                            parts.append(loaded)
+                    elif key in conf:
+                        parts.append(OmegaConf.masked_copy(conf, [key]))
+                conf = OmegaConf.unsafe_merge(*parts) if parts else OmegaConf.create()
                 if selfrefs:
                     use_sources[0] = conf
+
+        # Detect orphaned _scrub / _scrub_<suffix> keys: their companion directive was
+        # never present (or was misspelled), so they were never popped during processing.
+        # Exception: if the companion directive is still in conf, processing was simply
+        # disabled (includes=False or use_sources=None) — not an error in that case.
+        for key in conf.keys():
+            if key == "_scrub" or key.startswith("_scrub_"):
+                if key == "_scrub":
+                    has_companion = "_include" in conf or "_use" in conf
+                else:
+                    suffix = key[len("_scrub_") :]
+                    has_companion = f"_include_{suffix}" in conf or f"_use_{suffix}" in conf
+                if not has_companion:
+                    raise ConfigurattError(f"{errloc}: '{key}' has no matching _include or _use directive")
 
         # recurse into content
         for key, value in conf.items_ex(resolve=False):
